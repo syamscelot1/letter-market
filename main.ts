@@ -1,177 +1,193 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Letter Market — program penyerahan entry.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Tugasnya cuma tiga langkah: salin game/ dan screenshots/ dari samping
+// script ini ke direktori output, lalu minta pustaka dossier make.fun
+// menulis dossier.json dari keduanya. Tidak ada jaringan di sini, hanya
+// memindahkan berkas dan menulis satu dokumen JSON.
+//
+// Dijalankan sebagai `node main.ts` (Node 22, type stripping). Direktori
+// output dibaca dari MAKEFUN_OUTPUT_DIR, atau '/output' bila tak diset.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
-import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+import {
+  buildDossier,
+  DOSSIER_MAX_BYTES,
+  DOSSIER_MAX_IMAGES,
+  DossierError,
+  GAME_PATH_MAX_BYTES,
+  INDEX_HTML_MAX_BYTES,
+  type DossierCaps,
+} from './vendor/makefun-game.ts';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+// ------------------------------------------------------------------ batas
 
-// The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
-// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
-// files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
-// screenshots/ and dossier.json).
-const caps: DossierCaps = {
+// Batas yang dipakai buildDossier, sama dengan gate bounty ini.
+const DOSSIER_CAPS: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
+  game_path_max_bytes: GAME_PATH_MAX_BYTES,
 };
-try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
-} catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
-  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
-  console.error(refusalReport(out, 'game', caps, err));
-  process.exitCode = 1;
-}
 
-// ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
+const SHOT_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const PNG_HEAD = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const JPEG_HEAD = [0xff, 0xd8, 0xff];
 
-/**
- * Every refusal buildDossier would make of `dir` under `caps`, one line each, where buildDossier itself stops at the
- * first: a cap (`dossier cap:`) with the path over it and what was measured, a count or bytes, or another rule a file
- * breaks (`dossier:`). `root` is the directory the kit hands in, game or app. It reads only directory listings and
- * each screenshot's first 8 bytes.
- */
-function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): string[] {
-  const found: string[] = [];
-  const n = (v: number): string => v.toLocaleString('en-US');
-  const cap = (k: 'max_files' | 'max_bytes' | 'path_max_bytes'): number | undefined => (caps as unknown as Record<string, number | undefined>)[`${root}_${k}`];
-  const isDirectory = (path: string): boolean => {
-    try {
-      return lstatSync(path).isDirectory();
-    } catch {
-      return false;
+const utf8Len = (s: string): number => Buffer.byteLength(s, 'utf8');
+
+const startsWithBytes = (buf: Uint8Array, head: readonly number[]): boolean =>
+  head.every((b, i) => buf[i] === b);
+
+// ------------------------------------------------------- pemeriksaan game/
+
+// Menelusuri game/ sekali jalan dan mencatat setiap pelanggaran batas:
+// entri terlalu banyak, byte terlalu banyak, path terlalu panjang,
+// symlink atau berkas istimewa, dan index.html yang hilang atau gemuk.
+function checkGameTree(root: string): string[] {
+  const faults: string[] = [];
+  if (!existsSync(root)) return ['game/ hilang: tidak ada direktori game/ di output'];
+  if (!lstatSync(root).isDirectory()) return ['game/ bukan direktori'];
+
+  let entries = 0;
+  let total = 0;
+  const walk = (dir: string, rel: string): void => {
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      const path = rel === '' ? item.name : `${rel}/${item.name}`;
+      entries += 1;
+      if (entries > DOSSIER_CAPS.game_max_files!) {
+        faults.push(`game/: ${entries} entri (berkas + direktori), melebihi batas ${DOSSIER_CAPS.game_max_files}`);
+        return;
+      }
+      if (utf8Len(path) > GAME_PATH_MAX_BYTES) {
+        faults.push(`game/${path}: panjang path ${utf8Len(path)} byte, melebihi batas ${GAME_PATH_MAX_BYTES}`);
+      }
+      const full = join(dir, item.name);
+      if (item.isDirectory()) {
+        walk(full, path);
+      } else if (item.isFile()) {
+        total += lstatSync(full).size;
+        if (total > DOSSIER_CAPS.game_max_bytes!) {
+          faults.push(`game/: total ${total} byte, melebihi batas ${DOSSIER_CAPS.game_max_bytes}`);
+          return;
+        }
+      } else {
+        faults.push(`game/${path}: symlink atau berkas istimewa (game/ hanya berisi berkas dan direktori biasa)`);
+      }
     }
   };
-  const listing = (path: string, shown: string) => {
-    try {
-      return readdirSync(path, { withFileTypes: true });
-    } catch {
-      found.push(`dossier: ${shown} cannot be read`);
-      return [];
-    }
-  };
+  walk(root, '');
 
-  // The tree, walked as buildDossier walks it: every file, directory and link is an entry, and the files' sizes are summed.
-  const treeDir = join(dir, root);
-  const maxEntries = cap('max_files') ?? Infinity;
-  const maxTreeBytes = cap('max_bytes') ?? Infinity;
-  const maxPathBytes = cap('path_max_bytes') ?? GAME_PATH_MAX_BYTES;
-  if (!isDirectory(treeDir)) found.push(`dossier: ${root}/ is missing or not a directory (it is a directory of static files, its index.html at its root)`);
-  else {
-    const files: { path: string; bytes: number }[] = [];
-    const directories: string[] = [];
-    const longPaths: string[] = [];
-    // The entries in each directory at the tree's root, at any depth: where a count over the cap comes from.
-    const under = new Map<string, number>();
-    let entries = 0;
-    const stack = [''];
-    while (stack.length > 0) {
-      const rel = stack.pop()!;
-      for (const e of listing(rel === '' ? treeDir : join(treeDir, rel), rel === '' ? `${root}/` : `${root}/${rel}/`)) {
-        const path = rel === '' ? e.name : `${rel}/${e.name}`;
-        const pathBytes = Buffer.byteLength(path);
-        if (pathBytes > maxPathBytes) longPaths.push(`dossier cap: ${root}/${path} is a path of ${n(pathBytes)} bytes (max ${n(maxPathBytes)})`);
-        entries++;
-        const top = path.split('/')[0]!;
-        const st = lstatSync(join(treeDir, path));
-        if (st.isDirectory()) {
-          directories.push(path);
-          stack.push(path);
-        } else if (st.isFile()) files.push({ path, bytes: st.size });
-        else found.push(`dossier: ${root}/${path} is a symbolic link or special file (${root}/ holds plain files and directories only)`);
-        if (rel !== '') under.set(top, (under.get(top) ?? 0) + 1);
-      }
-    }
-    found.push(...longPaths.slice(0, 5));
-    if (longPaths.length > 5) found.push(`dossier cap: ... and ${n(longPaths.length - 5)} more paths under ${root}/ over ${n(maxPathBytes)} bytes`);
-    if (entries > maxEntries) {
-      const most = [...under].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([top, count]) => `${root}/${top}/ (${n(count)})`);
-      found.push(`dossier cap: ${root}/ has ${n(entries)} files and directories (max ${n(maxEntries)})${most.length > 0 ? `; the most in ${most.join(', ')}` : ''}`);
-    }
-    const total = files.reduce((sum, f) => sum + f.bytes, 0);
-    if (total > maxTreeBytes) {
-      const largest = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, 3).map((f) => `${root}/${f.path} (${n(f.bytes)} bytes)`);
-      found.push(`dossier cap: ${root}/'s files come to ${n(total)} bytes (max ${n(maxTreeBytes)}); the largest: ${largest.join(', ')}`);
-    }
-    const index = files.find((f) => f.path === 'index.html');
-    if (directories.includes('index.html')) found.push(`dossier: ${root}/index.html is a directory, not the page`);
-    else if (index === undefined) found.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}/'s root)`);
-    else if (index.bytes > INDEX_HTML_MAX_BYTES) found.push(`dossier cap: ${root}/index.html is ${n(index.bytes)} bytes (max ${n(INDEX_HTML_MAX_BYTES)})`);
+  const page = join(root, 'index.html');
+  if (!existsSync(page)) {
+    faults.push('game/index.html hilang: game harus punya index.html di root game/');
+  } else if (!lstatSync(page).isFile()) {
+    faults.push('game/index.html bukan berkas biasa');
+  } else if (lstatSync(page).size > INDEX_HTML_MAX_BYTES) {
+    faults.push(`game/index.html: ${lstatSync(page).size} byte, melebihi batas ${INDEX_HTML_MAX_BYTES}`);
   }
-
-  // screenshots/: its plain files whose names do not start with '.', in name order, as buildDossier reads them.
-  const shotsDir = join(dir, 'screenshots');
-  const maxShots = Math.min(caps.screenshots?.max ?? DOSSIER_MAX_IMAGES, DOSSIER_MAX_IMAGES);
-  const maxShotBytes = Math.min(caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES, DOSSIER_MAX_BYTES);
-  if (!isDirectory(shotsDir)) found.push('dossier: screenshots/ is missing or not a directory (it holds your PNG or JPEG screenshots, the first by name the cover)');
-  else {
-    const shots = listing(shotsDir, 'screenshots/')
-      .filter((e) => e.isFile() && !e.name.startsWith('.'))
-      .map((e) => e.name)
-      .sort();
-    if (shots.length === 0) found.push('dossier: screenshots/ holds no image (the first by name is the cover)');
-    if (shots.length > maxShots) found.push(`dossier cap: screenshots/ has ${n(shots.length)} files (max ${n(maxShots)}): ${shots.join(', ')}`);
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    for (const name of shots) {
-      const path = join(shotsDir, name);
-      if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) found.push(`dossier: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters, not starting with . or -`);
-      const bytes = lstatSync(path).size;
-      if (bytes > maxShotBytes) found.push(`dossier cap: screenshots/${name} is ${n(bytes)} bytes (max ${n(maxShotBytes)})`);
-      const head = Buffer.alloc(8);
-      const fd = openSync(path, 'r');
-      try {
-        readSync(fd, head, 0, 8, 0);
-      } finally {
-        closeSync(fd);
-      }
-      if (!head.equals(png) && !(head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)) {
-        found.push(`dossier: screenshots/${name} is neither a PNG nor a JPEG (screenshots/ holds only the images: keep a file such as shots.json beside it)`);
-      }
-    }
-  }
-  return found;
+  return faults;
 }
 
-/** What main.ts prints on stderr when buildDossier refuses: every refusal dossierRefusals finds, then buildDossier's own words. */
-function refusalReport(dir: string, root: 'game' | 'app', caps: DossierCaps, err: Error): string {
-  let found: string[] = [];
+// ------------------------------------------------- pemeriksaan screenshots/
+
+// Memeriksa screenshots/ dan mencatat setiap pelanggaran: direktori
+// hilang atau kosong, berkas terlalu banyak, nama tak sesuai pola,
+// berkas terlalu besar, atau isi yang bukan PNG maupun JPEG.
+function checkShots(root: string): string[] {
+  const faults: string[] = [];
+  if (!existsSync(root)) return ['screenshots/ hilang: tidak ada direktori screenshots/ di output'];
+  if (!lstatSync(root).isDirectory()) return ['screenshots/ bukan direktori'];
+
+  const names = readdirSync(root, { withFileTypes: true })
+    .filter((item) => item.isFile() && !item.name.startsWith('.'))
+    .map((item) => item.name);
+  if (names.length === 0) return ['screenshots/ kosong: tidak ada gambar di dalamnya'];
+
+  const shotMax = Math.min(DOSSIER_CAPS.screenshots!.max, DOSSIER_MAX_IMAGES);
+  if (names.length > shotMax) {
+    faults.push(`screenshots/: ${names.length} berkas, melebihi batas ${shotMax}`);
+  }
+  for (const name of names) {
+    const full = join(root, name);
+    if (!SHOT_NAME.test(name)) {
+      faults.push(`screenshots/${name}: nama tidak cocok pola (huruf/angka/._-, 1-128 karakter, tidak diawali . atau -)`);
+    }
+    const size = lstatSync(full).size;
+    if (size > DOSSIER_CAPS.screenshots!.max_bytes) {
+      faults.push(`screenshots/${name}: ${size} byte, melebihi batas ${DOSSIER_CAPS.screenshots!.max_bytes} (256 KiB)`);
+      continue;
+    }
+    const head = new Uint8Array(readFileSync(full).subarray(0, 8));
+    if (!startsWithBytes(head, PNG_HEAD) && !startsWithBytes(head, JPEG_HEAD)) {
+      faults.push(`screenshots/${name}: bukan PNG (89 50 4E 47 0D 0A 1A 0A) maupun JPEG (FF D8 FF)`);
+    }
+  }
+  return faults;
+}
+
+// ------------------------------------------------------------- laporan tolak
+
+// Laporan penolakan ke stderr: pesan DossierError di atas, lalu semua
+// pelanggaran yang ditemukan pemeriksa di atas, satu per baris.
+function reportRejection(outDir: string, err: DossierError): void {
+  const faults = [...checkGameTree(join(outDir, 'game')), ...checkShots(join(outDir, 'screenshots'))];
+  const lines = [
+    'DITOLAK: dossier tidak dapat dibuat.',
+    `  alasan: ${err.message}`,
+    ...(err.limit !== null ? [`  batas: ${err.limit}`] : []),
+    ...(faults.length > 0
+      ? ['  pelanggaran yang ditemukan:', ...faults.map((f) => `    - ${f}`)]
+      : ['  (pemeriksa ulang tidak menemukan pelanggaran lain di game/ dan screenshots/)']),
+  ];
+  console.error(lines.join('\n'));
+}
+
+// -------------------------------------------------------------------- utama
+
+function main(): void {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  mkdirSync(outDir, { recursive: true });
+
+  const gameSrc = join(here, 'game');
+  if (existsSync(gameSrc)) cpSync(gameSrc, join(outDir, 'game'), { recursive: true });
+
+  const shotsSrc = join(here, 'screenshots');
+  if (existsSync(shotsSrc)) {
+    mkdirSync(join(outDir, 'screenshots'), { recursive: true });
+    cpSync(shotsSrc, join(outDir, 'screenshots'), { recursive: true });
+  }
+
+  let dossier: Uint8Array;
   try {
-    found = dossierRefusals(dir, root, caps);
-  } catch {
-    // A file that went away mid-walk: buildDossier's own words below still name what it refused.
+    dossier = buildDossier(outDir, DOSSIER_CAPS);
+  } catch (err) {
+    if (err instanceof DossierError) {
+      reportRejection(outDir, err);
+      process.exit(1);
+    }
+    throw err;
   }
-  if (found.length === 0) return `main.ts: no dossier.json written: ${err.message}`;
-  return [
-    `main.ts: no dossier.json written: buildDossier refuses this entry (${found.length === 1 ? '1 reason' : `${found.length} reasons`}):`,
-    ...found.map((line) => `  ${line}`),
-    `(buildDossier stopped at the first it met: ${err.message})`,
-  ].join('\n');
+
+  const dossierPath = join(outDir, 'dossier.json');
+  writeFileSync(dossierPath, dossier);
+  if (statSync(dossierPath).size > DOSSIER_MAX_BYTES) {
+    console.error(`DITOLAK: dossier.json ${statSync(dossierPath).size} byte, melebihi batas ${DOSSIER_MAX_BYTES}`);
+    process.exit(1);
+  }
 }
+
+main();
